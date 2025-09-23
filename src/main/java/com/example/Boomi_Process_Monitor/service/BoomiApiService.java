@@ -11,7 +11,10 @@ import org.springframework.http.MediaType;
 import org.springframework.stereotype.Service;
 import org.springframework.web.reactive.function.client.WebClient;
 import reactor.core.publisher.Mono;
-
+import java.time.LocalDate;
+import java.time.LocalDateTime;
+import java.time.format.DateTimeFormatter;
+import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
 import java.util.Base64;
 import java.util.List;
@@ -41,13 +44,34 @@ public class BoomiApiService {
     }
 
     public Mono<List<ExecutionRecord>> getExecutionRecords(QueryRequest request) {
-        // Create the query as a Map to ensure correct JSON structure
-        Map<String, Object> queryFilter = buildQueryAsMap(request);
+        return getAllExecutionRecordsWithDateChunking(request);
+    }
+
+    private Mono<List<ExecutionRecord>> getAllExecutionRecordsWithDateChunking(QueryRequest request) {
+        // First try to get all records with a simple query
+        return getSingleBatchRecords(request)
+                .flatMap(initialRecords -> {
+                    System.out.println("Initial batch retrieved: " + initialRecords.size() + " records");
+
+                    // If we got exactly 100 records, there might be more - use date chunking
+                    if (initialRecords.size() >= 100) {
+                        System.out.println("Potential for more records detected. Using date-based chunking strategy...");
+                        return getRecordsWithDateChunking(request);
+                    } else {
+                        System.out.println("All records retrieved in single batch: " + initialRecords.size());
+                        return Mono.just(initialRecords);
+                    }
+                });
+    }
+
+    private Mono<List<ExecutionRecord>> getSingleBatchRecords(QueryRequest request) {
+        // Create the query as a Map without pagination parameters
+        Map<String, Object> queryFilter = buildSimpleQueryAsMap(request);
 
         // Debug: Print the query being sent
         try {
             String queryJson = objectMapper.writeValueAsString(queryFilter);
-            System.out.println("Sending query: " + queryJson);
+            System.out.println("Sending simple query: " + queryJson);
         } catch (Exception e) {
             System.err.println("Error serializing query: " + e.getMessage());
         }
@@ -69,21 +93,240 @@ public class BoomiApiService {
                     });
                 })
                 .bodyToMono(String.class)
-                .map(response -> {
-                    try {
-                        List<ExecutionRecord> records = parseExecutionRecords(response);
-                        System.out.println("Successfully retrieved " + records.size() + " records");
-                        return records;
-                    } catch (Exception e) {
-                        System.err.println("Error processing response: " + e.getMessage());
-                        e.printStackTrace();
-                        return new ArrayList<ExecutionRecord>();
-                    }
+                .map(this::parseExecutionRecords);
+    }
+
+    private Mono<List<ExecutionRecord>> getRecordsWithDateChunking(QueryRequest request) {
+        try {
+            // Parse the date range
+            LocalDate startDate = LocalDate.parse(request.getStartDate());
+            LocalDate endDate = LocalDate.parse(request.getEndDate());
+
+            long daysBetween = ChronoUnit.DAYS.between(startDate, endDate);
+
+            // If the date range is small (1-2 days), try hourly chunks
+            if (daysBetween <= 2) {
+                return getRecordsWithHourlyChunks(request, startDate, endDate);
+            }
+            // If medium range (3-30 days), try daily chunks
+            else if (daysBetween <= 30) {
+                return getRecordsWithDailyChunks(request, startDate, endDate);
+            }
+            // For larger ranges, try weekly chunks
+            else {
+                return getRecordsWithWeeklyChunks(request, startDate, endDate);
+            }
+        } catch (Exception e) {
+            System.err.println("Error in date chunking: " + e.getMessage());
+            // Fallback to simple query
+            return getSingleBatchRecords(request);
+        }
+    }
+
+    private Mono<List<ExecutionRecord>> getRecordsWithDailyChunks(QueryRequest request, LocalDate startDate, LocalDate endDate) {
+        List<Mono<List<ExecutionRecord>>> dailyQueries = new ArrayList<>();
+        LocalDate currentDate = startDate;
+
+        System.out.println("Using daily chunking strategy from " + startDate + " to " + endDate);
+
+        while (!currentDate.isAfter(endDate)) {
+            final LocalDate queryDate = currentDate;
+
+            // Create a query for this specific day
+            QueryRequest dayRequest = new QueryRequest(
+                    request.getEnvironment(),
+                    queryDate.toString(),
+                    queryDate.toString(),
+                    request.getProcessName()
+            );
+
+            Mono<List<ExecutionRecord>> dayQuery = getSingleBatchRecords(dayRequest)
+                    .doOnNext(records -> System.out.println("Day " + queryDate + ": " + records.size() + " records"))
+                    .onErrorResume(error -> {
+                        System.err.println("Error fetching records for " + queryDate + ": " + error.getMessage());
+                        return Mono.just(new ArrayList<>());
+                    });
+
+            dailyQueries.add(dayQuery);
+            currentDate = currentDate.plusDays(1);
+        }
+
+        // Execute all daily queries and combine results
+        return Mono.zip(dailyQueries, objects -> {
+            List<ExecutionRecord> allRecords = new ArrayList<>();
+            for (Object obj : objects) {
+                @SuppressWarnings("unchecked")
+                List<ExecutionRecord> dayRecords = (List<ExecutionRecord>) obj;
+                allRecords.addAll(dayRecords);
+            }
+            System.out.println("Daily chunking complete. Total records: " + allRecords.size());
+            return allRecords;
+        });
+    }
+
+    private Mono<List<ExecutionRecord>> getRecordsWithHourlyChunks(QueryRequest request, LocalDate startDate, LocalDate endDate) {
+        // For very recent data, try 6-hour chunks
+        List<Mono<List<ExecutionRecord>>> hourlyQueries = new ArrayList<>();
+        LocalDateTime currentDateTime = startDate.atStartOfDay();
+        LocalDateTime endDateTime = endDate.atTime(23, 59, 59);
+
+        System.out.println("Using 6-hour chunking strategy");
+
+        while (!currentDateTime.isAfter(endDateTime)) {
+            LocalDateTime chunkEnd = currentDateTime.plusHours(6);
+            if (chunkEnd.isAfter(endDateTime)) {
+                chunkEnd = endDateTime;
+            }
+
+            final LocalDateTime queryStart = currentDateTime;
+            final LocalDateTime queryEnd = chunkEnd;
+
+            // Create ISO format strings
+            String startISO = queryStart.format(DateTimeFormatter.ISO_LOCAL_DATE_TIME) + ".000Z";
+            String endISO = queryEnd.format(DateTimeFormatter.ISO_LOCAL_DATE_TIME) + ".999Z";
+
+            Map<String, Object> chunkQuery = buildQueryWithCustomDates(request, startISO, endISO);
+
+            Mono<List<ExecutionRecord>> chunkQueryMono = executeCustomQuery(chunkQuery)
+                    .doOnNext(records -> System.out.println("6-hour chunk " + queryStart + " to " + queryEnd + ": " + records.size() + " records"))
+                    .onErrorResume(error -> {
+                        System.err.println("Error fetching chunk " + queryStart + " to " + queryEnd + ": " + error.getMessage());
+                        return Mono.just(new ArrayList<>());
+                    });
+
+            hourlyQueries.add(chunkQueryMono);
+            currentDateTime = currentDateTime.plusHours(6);
+        }
+
+        // Execute all chunk queries and combine results
+        return Mono.zip(hourlyQueries, objects -> {
+            List<ExecutionRecord> allRecords = new ArrayList<>();
+            for (Object obj : objects) {
+                @SuppressWarnings("unchecked")
+                List<ExecutionRecord> chunkRecords = (List<ExecutionRecord>) obj;
+                allRecords.addAll(chunkRecords);
+            }
+            System.out.println("6-hour chunking complete. Total records: " + allRecords.size());
+            return allRecords;
+        });
+    }
+
+    private Mono<List<ExecutionRecord>> getRecordsWithWeeklyChunks(QueryRequest request, LocalDate startDate, LocalDate endDate) {
+        List<Mono<List<ExecutionRecord>>> weeklyQueries = new ArrayList<>();
+        LocalDate currentDate = startDate;
+
+        System.out.println("Using weekly chunking strategy from " + startDate + " to " + endDate);
+
+        while (!currentDate.isAfter(endDate)) {
+            LocalDate weekEnd = currentDate.plusWeeks(1).minusDays(1);
+            if (weekEnd.isAfter(endDate)) {
+                weekEnd = endDate;
+            }
+
+            final LocalDate queryStart = currentDate;
+            final LocalDate queryEnd = weekEnd;
+
+            // Create a query for this week
+            QueryRequest weekRequest = new QueryRequest(
+                    request.getEnvironment(),
+                    queryStart.toString(),
+                    queryEnd.toString(),
+                    request.getProcessName()
+            );
+
+            Mono<List<ExecutionRecord>> weekQuery = getSingleBatchRecords(weekRequest)
+                    .doOnNext(records -> System.out.println("Week " + queryStart + " to " + queryEnd + ": " + records.size() + " records"))
+                    .onErrorResume(error -> {
+                        System.err.println("Error fetching records for week " + queryStart + " to " + queryEnd + ": " + error.getMessage());
+                        return Mono.just(new ArrayList<>());
+                    });
+
+            weeklyQueries.add(weekQuery);
+            currentDate = currentDate.plusWeeks(1);
+        }
+
+        // Execute all weekly queries and combine results
+        return Mono.zip(weeklyQueries, objects -> {
+            List<ExecutionRecord> allRecords = new ArrayList<>();
+            for (Object obj : objects) {
+                @SuppressWarnings("unchecked")
+                List<ExecutionRecord> weekRecords = (List<ExecutionRecord>) obj;
+                allRecords.addAll(weekRecords);
+            }
+            System.out.println("Weekly chunking complete. Total records: " + allRecords.size());
+            return allRecords;
+        });
+    }
+
+    private Map<String, Object> buildQueryWithCustomDates(QueryRequest request, String startISO, String endISO) {
+        List<Map<String, Object>> nestedExpressions = new ArrayList<>();
+
+        // Atom ID filter
+        String atomId = request.getAtomId();
+        if (atomId != null) {
+            nestedExpressions.add(Map.of(
+                    "argument", List.of(atomId),
+                    "operator", "EQUALS",
+                    "property", "atomId"
+            ));
+        }
+
+        // Custom date range filters
+        nestedExpressions.add(Map.of(
+                "argument", List.of(startISO),
+                "operator", "GREATER_THAN_OR_EQUAL",
+                "property", "executionTime"
+        ));
+
+        nestedExpressions.add(Map.of(
+                "argument", List.of(endISO),
+                "operator", "LESS_THAN_OR_EQUAL",
+                "property", "executionTime"
+        ));
+
+        // Process name filter (optional)
+        if (request.getProcessName() != null && !request.getProcessName().trim().isEmpty()
+                && !request.getProcessName().equals("all")) {
+            nestedExpressions.add(Map.of(
+                    "argument", List.of(request.getProcessName()),
+                    "operator", "EQUALS",
+                    "property", "processName"
+            ));
+        }
+
+        Map<String, Object> expression = Map.of(
+                "operator", "and",
+                "nestedExpression", nestedExpressions
+        );
+
+        return Map.of("QueryFilter", Map.of("expression", expression));
+    }
+
+    private Mono<List<ExecutionRecord>> executeCustomQuery(Map<String, Object> queryFilter) {
+        String auth = Base64.getEncoder().encodeToString((username + ":" + password).getBytes());
+
+        return webClient.post()
+                .uri(baseUrl + "/" + accountId + "/ExecutionRecord/query")
+                .header(HttpHeaders.AUTHORIZATION, "Basic " + auth)
+                .header(HttpHeaders.CONTENT_TYPE, MediaType.APPLICATION_JSON_VALUE)
+                .header(HttpHeaders.ACCEPT, MediaType.APPLICATION_JSON_VALUE)
+                .bodyValue(queryFilter)
+                .retrieve()
+                .onStatus(status -> !status.is2xxSuccessful(), response -> {
+                    return response.bodyToMono(String.class).flatMap(errorBody -> {
+                        System.err.println("HTTP Error " + response.statusCode() + ": " + errorBody);
+                        return Mono.error(new RuntimeException("API Error: " + response.statusCode() + " - " + errorBody));
+                    });
                 })
-                .onErrorReturn(new ArrayList<>());
+                .bodyToMono(String.class)
+                .map(this::parseExecutionRecords);
     }
 
     private Map<String, Object> buildQueryAsMap(QueryRequest request) {
+        return buildSimpleQueryAsMap(request);
+    }
+
+    private Map<String, Object> buildSimpleQueryAsMap(QueryRequest request) {
         List<Map<String, Object>> nestedExpressions = new ArrayList<>();
 
         // Atom ID filter (using environment-based atom ID)
@@ -116,7 +359,7 @@ public class BoomiApiService {
             ));
         }
 
-        // Process name filter
+        // Process name filter (optional)
         if (request.getProcessName() != null && !request.getProcessName().trim().isEmpty()
                 && !request.getProcessName().equals("all")) {
             nestedExpressions.add(Map.of(
@@ -131,136 +374,9 @@ public class BoomiApiService {
                 "nestedExpression", nestedExpressions
         );
 
-        Map<String, Object> queryFilter = Map.of("expression", expression);
-
-        return Map.of("QueryFilter", queryFilter);
+        return Map.of("QueryFilter", Map.of("expression", expression));
     }
 
-    private BoomiQueryFilter buildQueryFilter(QueryRequest request) {
-        return buildQueryFilter(request, null);
-    }
-
-    private BoomiQueryFilter buildQueryFilter(QueryRequest request, String cursor) {
-        List<BoomiQueryFilter.NestedExpression> nestedExpressions = List.of(
-                new BoomiQueryFilter.NestedExpression(
-                        List.of(request.getAtomId()),
-                        "EQUALS",
-                        "atomId"
-                ),
-                new BoomiQueryFilter.NestedExpression(
-                        List.of(request.getStartDate()),
-                        "GREATER_THAN_OR_EQUAL",
-                        "executionTime"
-                ),
-                new BoomiQueryFilter.NestedExpression(
-                        List.of(request.getEndDate()),
-                        "LESS_THAN_OR_EQUAL",
-                        "executionTime"
-                )
-        );
-
-        BoomiQueryFilter.Expression expression = new BoomiQueryFilter.Expression("and", nestedExpressions);
-        BoomiQueryFilter.QueryFilter filter = new BoomiQueryFilter.QueryFilter(expression);
-
-        // Add cursor for pagination if provided
-        if (cursor != null && !cursor.isEmpty()) {
-            filter.setCursor(cursor);
-        }
-
-        return new BoomiQueryFilter(filter);
-    }
-
-    private BoomiApiResponse parseBoomiResponse(String jsonResponse) {
-        try {
-            System.out.println("Raw JSON Response: " + jsonResponse.substring(0, Math.min(500, jsonResponse.length())) + "...");
-
-            JsonNode rootNode = objectMapper.readTree(jsonResponse);
-            List<ExecutionRecord> records = new ArrayList<>();
-            boolean hasMoreResults = false;
-            String nextCursor = null;
-
-            // Handle Boomi API response structure
-            JsonNode resultNode = rootNode.get("result");
-            if (resultNode == null) {
-                resultNode = rootNode;
-            }
-
-            // Check for pagination info - Boomi uses different fields
-            JsonNode moreResultsNode = rootNode.get("@moreResults");
-            if (moreResultsNode != null) {
-                hasMoreResults = moreResultsNode.asBoolean();
-            }
-
-            // Check for cursor field
-            JsonNode cursorNode = rootNode.get("cursor");
-            if (cursorNode != null && !cursorNode.isNull()) {
-                nextCursor = cursorNode.asText();
-            }
-
-            // Alternative: check numberOfResults vs total
-            JsonNode numberOfResultsNode = rootNode.get("numberOfResults");
-            if (numberOfResultsNode != null) {
-                int numberOfResults = numberOfResultsNode.asInt();
-                // Boomi typically returns 100 records per page by default
-                hasMoreResults = numberOfResults >= 100;
-            }
-
-            if (resultNode.isArray()) {
-                for (JsonNode recordNode : resultNode) {
-                    try {
-                        ExecutionRecord record = parseExecutionRecordManually(recordNode);
-                        records.add(record);
-                    } catch (Exception e) {
-                        System.err.println("Error parsing individual record: " + e.getMessage());
-                        // Continue processing other records
-                    }
-                }
-
-                // If we got exactly 100 records and no explicit pagination info, assume more might exist
-                if (records.size() == 100 && !hasMoreResults && nextCursor == null) {
-                    hasMoreResults = true;
-                    // Use the last record's executionTime as cursor
-                    if (!records.isEmpty()) {
-                        ExecutionRecord lastRecord = records.get(records.size() - 1);
-                        if (lastRecord.getExecutionTime() != null) {
-                            nextCursor = lastRecord.getExecutionTime();
-                        }
-                    }
-                }
-            } else if (resultNode.isObject()) {
-                try {
-                    ExecutionRecord record = parseExecutionRecordManually(resultNode);
-                    records.add(record);
-                } catch (Exception e) {
-                    System.err.println("Error parsing single record: " + e.getMessage());
-                }
-            }
-
-            System.out.println("Parsed " + records.size() + " records, hasMoreResults: " + hasMoreResults + ", nextCursor: " + nextCursor);
-            return new BoomiApiResponse(records, hasMoreResults, nextCursor);
-
-        } catch (Exception e) {
-            System.err.println("Error parsing Boomi response: " + e.getMessage());
-            e.printStackTrace();
-            return new BoomiApiResponse(new ArrayList<>(), false, null);
-        }
-    }
-
-    private static class BoomiApiResponse {
-        private final List<ExecutionRecord> records;
-        private final boolean hasMoreResults;
-        private final String nextCursor;
-
-        public BoomiApiResponse(List<ExecutionRecord> records, boolean hasMoreResults, String nextCursor) {
-            this.records = records;
-            this.hasMoreResults = hasMoreResults;
-            this.nextCursor = nextCursor;
-        }
-
-        public List<ExecutionRecord> getRecords() { return records; }
-        public boolean hasMoreResults() { return hasMoreResults; }
-        public String getNextCursor() { return nextCursor; }
-    }
     private List<ExecutionRecord> parseExecutionRecords(String jsonResponse) {
         try {
             System.out.println("Raw JSON Response: " + jsonResponse.substring(0, Math.min(1000, jsonResponse.length())) + "...");
@@ -323,8 +439,6 @@ public class BoomiApiService {
         record.setErrorMessage(getStringValue(recordNode, "errorMessage"));
         record.setInboundDocumentCount(getStringValue(recordNode, "inboundDocumentCount"));
         record.setOutboundDocumentCount(getStringValue(recordNode, "outboundDocumentCount"));
-
-        // Handle executionDuration specially
         record.setExecutionDuration(getIntegerValue(recordNode, "executionDuration"));
 
         return record;
@@ -337,7 +451,6 @@ public class BoomiApiService {
         }
 
         if (fieldNode.isArray()) {
-            // Return first non-null element from array
             for (JsonNode element : fieldNode) {
                 if (!element.isNull()) {
                     return element.asText();
@@ -356,16 +469,13 @@ public class BoomiApiService {
         }
 
         if (fieldNode.isArray()) {
-            // Return first numeric element from array
             for (JsonNode element : fieldNode) {
                 if (element.isNumber()) {
                     return element.asInt();
                 } else if (element.isTextual()) {
                     try {
                         return Integer.parseInt(element.asText());
-                    } catch (NumberFormatException e) {
-                        // Continue to next element
-                    }
+                    } catch (NumberFormatException ignored) {}
                 }
             }
             return null;

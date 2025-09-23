@@ -14,6 +14,20 @@
         .status-warning { color: #ffc107; }
         .card-header { background: linear-gradient(135deg, #667eea 0%, #764ba2 100%); color: white; }
         .table-hover tbody tr:hover { background-color: rgba(102, 126, 234, 0.1); }
+        .filter-section {
+            background: #fff;
+            border-radius: 8px;
+            box-shadow: 0 2px 4px rgba(0,0,0,0.1);
+            padding: 20px;
+            margin-bottom: 20px;
+        }
+        .table-info-bar {
+            background: #e9ecef;
+            padding: 10px 15px;
+            border-radius: 5px;
+            margin-bottom: 10px;
+            font-size: 0.9em;
+        }
     </style>
 </head>
 <body>
@@ -28,8 +42,8 @@
                             <h4><i class="fas fa-chart-bar me-2"></i>Execution Records</h4>
                             <small>Environment: <span th:text="${queryRequest.environment}"></span> |
                                 <span th:if="${queryRequest.processName != null and !queryRequest.processName.isEmpty() and queryRequest.processName != 'all'}">
-                   Process: <span th:text="${queryRequest.processName}"></span> |
-               </span>
+                                           Process: <span th:text="${queryRequest.processName}"></span> |
+                                       </span>
                                 <span th:text="${queryRequest.startDate}"></span> to <span th:text="${queryRequest.endDate}"></span></small>
                         </div>
                         <div>
@@ -46,6 +60,9 @@
                                 <h5><i class="fas fa-list-ol text-primary"></i></h5>
                                 <h3 th:text="${recordCount}"></h3>
                                 <small class="text-muted">Total Records</small>
+                                <div th:if="${recordCount > 1000}" class="mt-2">
+                                    <span class="badge bg-warning">Large Dataset</span>
+                                </div>
                             </div>
                         </div>
                         <div class="col-md-4 text-center">
@@ -61,84 +78,127 @@
                             <small class="text-muted">Success Rate</small>
                         </div>
                     </div>
-                </div>
-            </div>
-        </div>
-    </div>
 
-    <!-- Records Table -->
-    <div class="row" th:if="${recordCount > 0}">
-        <div class="col">
-            <div class="card shadow">
-                <div class="card-header">
-                    <h5><i class="fas fa-table me-2"></i>Execution Details</h5>
-                </div>
-                <div class="card-body p-0">
-                    <div class="table-responsive">
-                        <table class="table table-hover mb-0">
-                            <thead class="table-dark">
-                            <tr>
-                                <th>Execution ID</th>
-                                <th>Document Details</th>
-                                <th>Process Name</th>
-                                <th>Execution Date and time</th>
-                                <th>Status</th>
-                                <th>Duration</th>
-                                <th>Execution Type</th>
-
-                            </tr>
-                            </thead>
-                            <tbody>
-                            <tr th:each="record : ${executionRecords}">
-                                <td>
-                                    <small class="font-monospace" th:text="${record.executionId}"></small>
-                                <td>
-                                            <span th:if="${record.inboundDocumentCount != null}"
-                                                  class="badge bg-info me-1"
-                                                  th:text="'In: ' + ${record.inboundDocumentCount}"></span>
-                                    <span th:if="${record.outboundDocumentCount != null}"
-                                          class="badge bg-secondary"
-                                          th:text="'Out: ' + ${record.outboundDocumentCount}"></span>
-                                </td>
-                                <td th:text="${record.processName ?: 'N/A'}"></td>
-                                <td>
-                                    <small th:text="${record.executionTime}"></small>
-                                </td>
-                                <td>
-                                            <span th:class="${record.status == 'COMPLETE' ? 'badge bg-success' :
-                                                           (record.status == 'ERROR' ? 'badge bg-danger' : 'badge bg-warning')}"
-                                                  th:text="${record.status ?: 'UNKNOWN'}"></span>
-                                </td>
-                                <td>
-                                            <span th:if="${record.executionDuration != null}"
-                                                  th:text="${record.executionDuration + ' ms'}"></span>
-                                    <span th:if="${record.executionDuration == null}" class="text-muted">N/A</span>
-                                </td>
-                                <td>
-                                    <small class="text-muted" th:text="${record.executionType ?: 'N/A'}"></small>
-                                </td>
-
-                            </tr>
-                            </tbody>
-                        </table>
+                    <!-- Loading indicator for large datasets -->
+                    <div th:if="${recordCount > 5000}" class="alert alert-info mt-3">
+                        <i class="fas fa-info-circle me-2"></i>
+                        <strong>Large Dataset Notice:</strong>
+                        Retrieved <span th:text="${recordCount}"></span> records.
+                        Chart rendering may take a moment for optimal performance.
                     </div>
                 </div>
             </div>
         </div>
     </div>
 
-    <!-- No Records Message -->
-    <div class="row" th:if="${recordCount == 0}">
+    <!-- Filter Section -->
+    <div class="row mb-3">
         <div class="col">
-            <div class="card shadow">
-                <div class="card-body text-center py-5">
-                    <i class="fas fa-search fa-3x text-muted mb-3"></i>
-                    <h4 class="text-muted">No Records Found</h4>
-                    <p class="text-muted">No execution records were found for the specified criteria.</p>
-                    <a href="/" class="btn btn-primary">
-                        <i class="fas fa-arrow-left me-1"></i>Try Different Parameters
-                    </a>
+            <div class="filter-section">
+                <div class="row align-items-center">
+                    <div class="col-md-3">
+                        <label for="statusFilter" class="form-label fw-bold">
+                            <i class="fas fa-filter me-2"></i>Filter by Status
+                        </label>
+                        <select class="form-select" id="statusFilter" onchange="filterRecords()">
+                            <option value="all">All Statuses</option>
+                            <option value="COMPLETE">Complete Only</option>
+                            <option value="ERROR">Error Only</option>
+                        </select>
+                    </div>
+                    <div class="col-md-6">
+                        <div class="table-info-bar" id="filterInfo">
+                            <i class="fas fa-info-circle me-2"></i>
+                            <span id="filteredCount">Showing all records</span>
+                        </div>
+                    </div>
+                    <div class="col-md-3 text-end">
+                        <button class="btn btn-outline-secondary btn-sm" onclick="clearFilter()">
+                            <i class="fas fa-times me-1"></i>Clear Filter
+                        </button>
+                    </div>
                 </div>
+            </div>
+        </div>
+    </div>
+
+    <!-- Records Table -->
+    <div class="table-responsive">
+        <div th:if="${recordCount > 2000}" class="alert alert-warning">
+            <i class="fas fa-exclamation-triangle me-2"></i>
+            <strong>Performance Note:</strong>
+            Displaying <span th:text="${recordCount}"></span> records.
+            Consider using more specific date ranges or process filters for better performance.
+        </div>
+
+        <table class="table table-hover mb-0" id="executionTable">
+            <thead class="table-dark">
+            <tr>
+                <th>Execution ID</th>
+                <th>Process Name</th>
+                <th>Execution Time</th>
+                <th>Status</th>
+                <th>Duration</th>
+                <th>Type</th>
+                <th>Documents</th>
+            </tr>
+            </thead>
+            <tbody>
+            <tr th:each="record, iterStat : ${executionRecords}" th:if="${iterStat.index < 1000}" class="table-row" th:attr="data-status=${record.status}">
+                <td>
+                    <small class="font-monospace" th:text="${record.executionId}"></small>
+                </td>
+                <td th:text="${record.processName ?: 'N/A'}"></td>
+                <td>
+                    <small th:text="${record.executionTime}"></small>
+                </td>
+                <td>
+                    <span th:class="${record.status == 'COMPLETE' ? 'badge bg-success' :
+                                   (record.status == 'ERROR' ? 'badge bg-danger' : 'badge bg-warning')}"
+                          th:text="${record.status ?: 'UNKNOWN'}"></span>
+                </td>
+                <td>
+                    <span th:if="${record.executionDuration != null}"
+                          th:text="${record.executionDuration + ' ms'}"></span>
+                    <span th:if="${record.executionDuration == null}" class="text-muted">N/A</span>
+                </td>
+                <td>
+                    <small class="text-muted" th:text="${record.executionType ?: 'N/A'}"></small>
+                </td>
+                <td>
+                    <span th:if="${record.inboundDocumentCount != null}"
+                          class="badge bg-info me-1"
+                          th:text="'In: ' + ${record.inboundDocumentCount}"></span>
+                    <span th:if="${record.outboundDocumentCount != null}"
+                          class="badge bg-secondary"
+                          th:text="'Out: ' + ${record.outboundDocumentCount}"></span>
+                </td>
+            </tr>
+            </tbody>
+        </table>
+
+        <!-- Show message if records are truncated in table view -->
+        <div th:if="${recordCount > 1000}" class="alert alert-info mt-3">
+            <i class="fas fa-info-circle me-2"></i>
+            <strong>Table Display Limit:</strong>
+            Showing first 1,000 records in table for performance.
+            All <span th:text="${recordCount}"></span> records are included in charts and statistics above.
+            <br><small class="mt-2">💡 <strong>Tip:</strong> Use more specific filters to reduce the dataset size.</small>
+        </div>
+    </div>
+</div>
+
+<!-- No Records Message -->
+<div class="row" th:if="${recordCount == 0}">
+    <div class="col">
+        <div class="card shadow">
+            <div class="card-body text-center py-5">
+                <i class="fas fa-search fa-3x text-muted mb-3"></i>
+                <h4 class="text-muted">No Records Found</h4>
+                <p class="text-muted">No execution records were found for the specified criteria.</p>
+                <a href="/" class="btn btn-primary">
+                    <i class="fas fa-arrow-left me-1"></i>Try Different Parameters
+                </a>
             </div>
         </div>
     </div>
@@ -180,45 +240,47 @@
     }
 
     // Status Chart
-    const ctx = document.getElementById('statusChart').getContext('2d');
-    new Chart(ctx, {
-        type: 'doughnut',
-        data: {
-            labels: Object.keys(statusCounts),
-            datasets: [{
-                data: Object.values(statusCounts),
-                backgroundColor: [
-                    '#28a745',  // Success
-                    '#dc3545',  // Error
-                    '#ffc107',  // Warning
-                    '#6c757d',  // Unknown
-                    '#17a2b8'   // Info
-                ],
-                borderWidth: 2,
-                borderColor: '#fff'
-            }]
-        },
-        options: {
-            responsive: true,
-            maintainAspectRatio: false,
-            plugins: {
-                legend: {
-                    position: 'bottom'
-                },
-                tooltip: {
-                    callbacks: {
-                        label: function(context) {
-                            return context.label + ': ' + context.parsed + ' records';
+    if (document.getElementById('statusChart')) {
+        const ctx = document.getElementById('statusChart').getContext('2d');
+        new Chart(ctx, {
+            type: 'doughnut',
+            data: {
+                labels: Object.keys(statusCounts),
+                datasets: [{
+                    data: Object.values(statusCounts),
+                    backgroundColor: [
+                        '#28a745',  // Success
+                        '#dc3545',  // Error
+                        '#ffc107',  // Warning
+                        '#6c757d',  // Unknown
+                        '#17a2b8'   // Info
+                    ],
+                    borderWidth: 2,
+                    borderColor: '#fff'
+                }]
+            },
+            options: {
+                responsive: true,
+                maintainAspectRatio: false,
+                plugins: {
+                    legend: {
+                        position: 'bottom'
+                    },
+                    tooltip: {
+                        callbacks: {
+                            label: function(context) {
+                                return context.label + ': ' + context.parsed + ' records';
+                            }
                         }
                     }
                 }
             }
-        }
-    });
+        });
+    }
 
     // Duration Chart (if we have duration data)
     const durationsData = records.filter(r => r.executionDuration).map(r => r.executionDuration);
-    if (durationsData.length > 0) {
+    if (durationsData.length > 0 && document.getElementById('durationChart')) {
         const durationCtx = document.getElementById('durationChart').getContext('2d');
 
         // Create histogram bins
@@ -282,6 +344,48 @@
             }
         });
     }
+
+    // Filter functionality
+    function filterRecords() {
+        const selectedStatus = document.getElementById('statusFilter').value;
+        const tableRows = document.querySelectorAll('#executionTable tbody tr.table-row');
+        let visibleCount = 0;
+
+        tableRows.forEach(row => {
+            const rowStatus = row.getAttribute('data-status');
+
+            if (selectedStatus === 'all' || rowStatus === selectedStatus) {
+                row.style.display = '';
+                visibleCount++;
+            } else {
+                row.style.display = 'none';
+            }
+        });
+
+        updateFilterInfo(selectedStatus, visibleCount, tableRows.length);
+    }
+
+    function updateFilterInfo(selectedStatus, visibleCount, totalCount) {
+        const filterInfoElement = document.getElementById('filteredCount');
+
+        if (selectedStatus === 'all') {
+            filterInfoElement.textContent = `Showing all ${totalCount} records`;
+        } else {
+            const statusText = selectedStatus === 'COMPLETE' ? 'Complete' : 'Error';
+            filterInfoElement.textContent = `Showing ${visibleCount} ${statusText} records out of ${totalCount} total`;
+        }
+    }
+
+    function clearFilter() {
+        document.getElementById('statusFilter').value = 'all';
+        filterRecords();
+    }
+
+    // Initialize filter info on page load
+    document.addEventListener('DOMContentLoaded', function() {
+        const totalRows = document.querySelectorAll('#executionTable tbody tr.table-row').length;
+        updateFilterInfo('all', totalRows, totalRows);
+    });
 </script>
 </body>
 </html>

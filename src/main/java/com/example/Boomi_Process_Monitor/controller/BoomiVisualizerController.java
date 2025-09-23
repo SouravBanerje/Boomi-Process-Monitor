@@ -42,15 +42,33 @@ public class BoomiVisualizerController {
             return Mono.just("index");
         }
 
+        // Add loading feedback
+        System.out.println("Starting execution record query for environment: " + queryRequest.getEnvironment());
+        System.out.println("Date range: " + queryRequest.getStartDate() + " to " + queryRequest.getEndDate());
+        if (queryRequest.getProcessName() != null && !queryRequest.getProcessName().isEmpty()) {
+            System.out.println("Process filter: " + queryRequest.getProcessName());
+        }
+
         return boomiApiService.getExecutionRecords(queryRequest)
                 .map(records -> {
                     model.addAttribute("queryRequest", queryRequest);
                     model.addAttribute("executionRecords", records);
                     model.addAttribute("recordCount", records.size());
+
+                    // Add some statistics for large datasets
+                    if (records.size() > 1000) {
+                        System.out.println("Large dataset retrieved: " + records.size() + " records");
+                        model.addAttribute("isLargeDataset", true);
+                    }
+
                     return "results";
+                })
+                .doOnError(error -> {
+                    System.err.println("Error in query processing: " + error.getMessage());
+                    model.addAttribute("queryRequest", queryRequest);
+                    model.addAttribute("error", "Failed to retrieve records: " + error.getMessage());
                 });
     }
-
     @GetMapping("/api/execution-records")
     @ResponseBody
     public Mono<List<ExecutionRecord>> getExecutionRecordsApi(@RequestParam String environment,
@@ -66,7 +84,4 @@ public class BoomiVisualizerController {
     public List<String> getProcessNames() {
         return boomiProcessService.getAllProcessNames();
     }
-
-
-
 }
